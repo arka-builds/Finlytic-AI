@@ -1,0 +1,2343 @@
+import html
+
+import streamlit as st
+import pandas as pd
+from src.database import (
+    initialize_user_database,
+    set_current_user,
+    clear_current_user,
+)
+from src.repository import (
+    get_transactions,
+    get_budgets,
+    add_transaction,
+    update_transaction,
+    delete_transaction,
+)
+from src.finance_chat import answer_question as module_answer_question
+from src.llm_client import answer_with_llm
+from src.config import SHOW_RESET_CODE
+from src import agent as finance_agent
+from src.auth import (
+    init_auth_db,
+    register_user,
+    authenticate_user,
+    create_password_reset_code,
+    reset_password,
+)
+
+# ============================================================
+# PAGE CONFIGURATION
+# ============================================================
+
+st.set_page_config(
+    page_title="Finlytic AI",
+    page_icon="💰",
+    layout="wide",
+)
+
+
+# ============================================================
+# THEME
+# ============================================================
+
+from pathlib import Path
+
+_STYLES = Path(__file__).parent / "assets" / "styles.css"
+st.markdown(f"<style>{_STYLES.read_text(encoding='utf-8')}</style>", unsafe_allow_html=True)
+
+
+# ============================================================
+# AUTHENTICATION
+# ============================================================
+
+init_auth_db()
+
+if "authenticated" not in st.session_state:
+    st.session_state.authenticated = False
+if "user_id" not in st.session_state:
+    st.session_state.user_id = None
+if "user_name" not in st.session_state:
+    st.session_state.user_name = None
+if "user_email" not in st.session_state:
+    st.session_state.user_email = None
+
+
+def show_authentication():
+    st.markdown(
+        """
+        <div style="max-width:620px;margin:50px auto 25px;text-align:center;">
+            <div style="font-size:42px;">💰</div>
+            <h1 style="margin-bottom:5px;">
+                Finlytic<span style="color:#10B981;">AI</span>
+            </h1>
+            <p style="color:#9CA3AF;">Personal Finance Command Center</p>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    login_tab, register_tab, forgot_tab = st.tabs(
+        ["🔐 Login", "📝 Register", "🔑 Forgot Password"]
+    )
+
+    with login_tab:
+        st.markdown("### Welcome back")
+        with st.form("login_form"):
+            email = st.text_input("Email", placeholder="you@example.com")
+            password = st.text_input("Password", type="password")
+            submitted = st.form_submit_button("🔐 Login", width="stretch")
+
+        if submitted:
+            if not email.strip() or not password:
+                st.error("Please enter both email and password.")
+            else:
+                result = authenticate_user(email, password)
+                if result.get("success"):
+                    st.session_state.authenticated = True
+                    st.session_state.user_id = result["user_id"]
+                    st.session_state.user_name = result["name"]
+                    st.session_state.user_email = result["email"]
+                    st.session_state.chat_history = []
+                    initialize_user_database(result["user_id"], load_demo=True)
+                    set_current_user(result["user_id"])
+                    st.rerun()
+                else:
+                    st.error(result.get("message", "Invalid email or password."))
+
+    with register_tab:
+        st.markdown("### Create your Finlytic AI account")
+        with st.form("register_form"):
+            name = st.text_input("Full name", placeholder="Your name")
+            email = st.text_input("Email address", placeholder="you@example.com", key="register_email")
+            password = st.text_input("Password", type="password", key="register_password")
+            confirm_password = st.text_input("Confirm password", type="password")
+            submitted = st.form_submit_button("📝 Create Account", width="stretch")
+
+        if submitted:
+            if password != confirm_password:
+                st.error("Passwords do not match.")
+            else:
+                success, message, user_id = register_user(name, email, password)
+                if success:
+                    initialize_user_database(user_id, load_demo=True)
+                    st.success("Account created successfully. You can now log in.")
+                else:
+                    st.error(message)
+
+    with forgot_tab:
+        st.markdown("### 🔑 Reset your password")
+        st.info("Enter your registered email address to generate a password reset code.")
+
+        reset_email = st.text_input(
+            "Registered Email",
+            placeholder="you@example.com",
+            key="forgot_email",
+        )
+
+        if st.button(
+            "📩 Generate Reset Code",
+            key="generate_reset_code",
+            width="stretch",
+        ):
+            success, message, reset_code = create_password_reset_code(reset_email)
+
+            if success:
+                st.session_state.reset_email = reset_email.strip().lower()
+                st.session_state.reset_code_generated = True
+                st.session_state.dev_reset_code = reset_code
+                st.success("Reset code generated successfully.")
+                if SHOW_RESET_CODE:
+                    # No email service is wired up, so demo mode shows the code
+                    # on screen. Set FINLYTIC_SHOW_RESET_CODE=false in production.
+                    st.warning(f"🔐 Demo-mode reset code: {reset_code}")
+                else:
+                    st.info("If the account exists, a reset code has been sent.")
+            else:
+                st.error(message)
+
+        if st.session_state.get("reset_code_generated", False):
+            st.divider()
+            st.markdown("### Create a new password")
+
+            entered_code = st.text_input(
+                "Reset Code",
+                placeholder="Enter 6-digit code",
+                key="entered_reset_code",
+            )
+            new_password = st.text_input(
+                "New Password",
+                type="password",
+                key="new_password",
+            )
+            confirm_new_password = st.text_input(
+                "Confirm New Password",
+                type="password",
+                key="confirm_new_password",
+            )
+
+            if st.button(
+                "🔐 Reset Password",
+                key="reset_password_button",
+                width="stretch",
+                type="primary",
+            ):
+                if not entered_code:
+                    st.error("Please enter the reset code.")
+                elif not new_password:
+                    st.error("Please enter a new password.")
+                elif new_password != confirm_new_password:
+                    st.error("Passwords do not match.")
+                else:
+                    success, message = reset_password(
+                        st.session_state.reset_email,
+                        entered_code,
+                        new_password,
+                    )
+                    if success:
+                        st.success("✅ Password reset successfully! You can now login with your new password.")
+                        st.session_state.pop("reset_code_generated", None)
+                        st.session_state.pop("dev_reset_code", None)
+                        st.session_state.pop("reset_email", None)
+                    else:
+                        st.error(message)
+
+
+if not st.session_state.authenticated:
+    show_authentication()
+    st.stop()
+
+# ------------------------------------------------------------
+# Background RAG warm-up
+# ------------------------------------------------------------
+# Start loading the semantic embedding model after authentication,
+# without blocking the login page or dashboard rendering. The first
+# RAG question will reuse the same cached model if warm-up finishes.
+if not st.session_state.get("rag_warmup_started", False):
+    st.session_state.rag_warmup_started = True
+
+    def _warmup_rag_model():
+        try:
+            from src.rag_engine import get_embedding_model
+            get_embedding_model()
+        except Exception:
+            pass
+
+    import threading
+    threading.Thread(target=_warmup_rag_model, daemon=True).start()
+
+# Heavy analytics/visualization modules are loaded only after authentication.
+# This keeps the login/register screen fast.
+import plotly.graph_objects as go
+import plotly.express as px
+from src.ml_expense_prediction import get_prediction
+from src.anomaly_detection import get_anomalies
+
+
+# ============================================================
+# CURRENT USER DATABASE
+# ============================================================
+
+CURRENT_USER_ID = int(st.session_state.user_id)
+set_current_user(CURRENT_USER_ID)
+
+initialize_user_database(CURRENT_USER_ID, load_demo=True)
+
+
+
+
+# ============================================================
+# LOAD DATA
+# ============================================================
+
+try:
+    transactions_df = get_transactions()
+except Exception as exc:
+    transactions_df = pd.DataFrame()
+    st.error(f"Unable to load transaction data: {exc}")
+
+
+# ============================================================
+# FINANCE CHAT HELPERS
+# ============================================================
+
+def detect_chat_intent(question):
+    """Detect the user's Finance Chat intent using deterministic keyword rules."""
+    text = str(question).strip().lower()
+
+    # General overview questions
+    if any(term in text for term in [
+        "overview",
+        "summarize my finances",
+        "summary of my finances",
+        "financial overview",
+        "financial situation",
+        "how am i doing financially",
+        "give me an overview",
+        "show me an overview",
+    ]):
+        return "general"
+
+    # Advice questions
+    if any(term in text for term in [
+        "what should i do",
+        "how can i improve",
+        "improve my finances",
+        "improve my financial",
+        "financial advice",
+        "give me advice",
+        "advise me",
+        "recommend something",
+        "recommendation",
+        "how should i manage my money",
+        "how can i save more",
+    ]):
+        return "advice"
+
+    # Savings-health questions must come before generic income/expense rules.
+    if any(term in text for term in [
+        "am i saving enough",
+        "is my savings enough",
+        "are my savings enough",
+        "saving enough",
+        "savings rate",
+        "saving rate",
+        "how much did i save",
+        "how much have i saved",
+        "my savings",
+        "how much savings",
+    ]):
+        return "savings"
+
+    # Savings projection questions
+    if any(term in text for term in [
+        "how much can i save next month",
+        "how much will i save next month",
+        "how much could i save next month",
+        "projected savings",
+        "savings projection",
+        "savings forecast",
+        "future savings",
+        "next month savings",
+        "next month's savings",
+    ]):
+        return "savings_projection"
+
+    # Expense-analysis questions
+    if any(term in text for term in [
+        "why are my expenses high",
+        "why is my spending high",
+        "why are my expenses so high",
+        "why is my spending so high",
+        "what is driving my expenses",
+        "what drives my expenses",
+        "main contributors to my expenses",
+        "main expense drivers",
+        "why do i spend so much",
+        "why am i spending so much",
+    ]):
+        return "expense_analysis"
+
+    # ML prediction questions
+    if any(term in text for term in [
+        "predict",
+        "prediction",
+        "forecast expense",
+        "next expense",
+        "future expense",
+        "expected expense",
+    ]):
+        return "prediction"
+
+    # Anomaly detection questions
+    if any(term in text for term in [
+        "anomaly",
+        "unusual spending",
+        "unusual transaction",
+        "abnormal spending",
+    ]):
+        return "anomaly"
+
+    # Income questions
+    if any(term in text for term in [
+        "income",
+        "salary",
+        "earn",
+        "earned",
+        "make",
+        "made",
+        "received",
+    ]):
+        return "income"
+
+    # General financial-education questions must be routed to RAG
+    # before broad expense keywords. Words such as "expenses" may appear
+    # as context in a question without asking for the user's expense total.
+    knowledge_question_cues = [
+        "emergency fund",
+        "emergency savings",
+        "how much should i keep",
+        "how much money should i keep",
+        "monthly essential expenses",
+        "essential monthly expenses",
+        "what is ",
+        "explain ",
+        "difference between",
+        "how do i calculate",
+        "how should i calculate",
+        "how can i calculate",
+        "how should i build",
+        "how can i build",
+        "how do i build",
+        "what should i know about",
+        "how does ",
+    ]
+    explicit_personal_data_cues = [
+        "how much did i spend",
+        "how much have i spent",
+        "what are my expenses",
+        "what is my total expense",
+        "what are my total expenses",
+        "show my expenses",
+        "total spending",
+        "my total spending",
+    ]
+    if (
+        any(term in text for term in knowledge_question_cues)
+        and not any(term in text for term in explicit_personal_data_cues)
+    ):
+        return "general"
+
+    # Expense/category questions
+    if any(term in text for term in [
+        "expense",
+        "expenses",
+        "spending",
+        "spent",
+        "spend",
+    ]):
+        if any(term in text for term in [
+            "biggest",
+            "highest",
+            "top",
+            "most",
+            "category",
+            "where am i spending",
+            "spending the most",
+            "should i reduce",
+            "which category should i reduce",
+            "reduce my spending",
+        ]):
+            return "category"
+
+        return "expenses"
+
+    return "general"
+
+
+
+def answer_chat_question(question, df):
+    """Answer Finance Chat questions using local analytics first, then the LLM."""
+    text = str(question).strip().lower()
+
+    if df is None or df.empty:
+        return "There is no financial transaction data available."
+
+    work = df.copy()
+    work["type_clean"] = (
+        work["type"].astype(str).str.strip().str.lower()
+    )
+    work["amount"] = pd.to_numeric(
+        work["amount"],
+        errors="coerce",
+    ).fillna(0.0)
+
+    income = float(
+        work.loc[
+            work["type_clean"] == "income",
+            "amount",
+        ].sum()
+    )
+
+    expenses_df = work[
+        work["type_clean"] == "expense"
+    ].copy()
+
+    expenses = float(expenses_df["amount"].sum())
+    savings = income - expenses
+    savings_rate = (
+        savings / income * 100
+        if income > 0
+        else 0.0
+    )
+
+    intent = detect_chat_intent(question)
+
+    # --------------------------------------------------------
+    # Basic deterministic financial answers
+    # --------------------------------------------------------
+
+    if intent == "income":
+        return f"Your total income is ₹{income:,.2f}."
+
+    if intent == "expenses":
+        return f"Your total expenses are ₹{expenses:,.2f}."
+
+    # --------------------------------------------------------
+    # Savings health
+    # --------------------------------------------------------
+
+    if intent == "savings":
+        if "rate" in text:
+            return f"📈 Your savings rate is {savings_rate:.2f}%."
+
+        if any(term in text for term in [
+            "am i saving enough",
+            "is my savings enough",
+            "are my savings enough",
+            "saving enough",
+        ]):
+            if savings_rate >= 30:
+                assessment = (
+                    "Your recorded savings rate is relatively high. "
+                    "You are retaining a substantial portion of your "
+                    "recorded income."
+                )
+            elif savings_rate >= 20:
+                assessment = (
+                    "Your recorded savings rate shows that you are "
+                    "retaining a meaningful portion of your income. "
+                    "You can still review your largest expense "
+                    "categories if you want to save more."
+                )
+            elif savings_rate >= 10:
+                assessment = (
+                    "Your recorded savings rate is positive, but there "
+                    "may be room to increase savings by reviewing "
+                    "discretionary expenses."
+                )
+            else:
+                assessment = (
+                    "Your recorded savings rate is low. Reviewing your "
+                    "largest expense categories may help you increase "
+                    "the amount you save."
+                )
+
+            return (
+                "### 💰 Savings Health\n\n"
+                "| Metric | Value |\n"
+                "|---|---:|\n"
+                f"| 💵 Recorded income | ₹{income:,.2f} |\n"
+                f"| 💸 Recorded expenses | ₹{expenses:,.2f} |\n"
+                f"| 💰 Net savings | ₹{savings:,.2f} |\n"
+                f"| 📈 Savings rate | {savings_rate:.1f}% |\n\n"
+                f"**Finlytic AI insight:** {assessment}"
+            )
+
+        return (
+            "### 💰 Savings Summary\n\n"
+            "| Metric | Value |\n"
+            "|---|---:|\n"
+            f"| 💰 Net savings | ₹{savings:,.2f} |\n"
+            f"| 📈 Savings rate | {savings_rate:.2f}% |"
+        )
+
+    # --------------------------------------------------------
+    # Savings projection
+    # --------------------------------------------------------
+
+    if intent == "savings_projection":
+        monthly = work.copy()
+        monthly["date_clean"] = pd.to_datetime(
+            monthly["date"],
+            errors="coerce",
+        )
+        monthly = monthly.dropna(subset=["date_clean"])
+
+        if monthly.empty:
+            return (
+                "I need valid transaction dates to estimate "
+                "next month's savings."
+            )
+
+        monthly["month"] = (
+            monthly["date_clean"]
+            .dt.to_period("M")
+            .astype(str)
+        )
+
+        monthly_income = (
+            monthly[monthly["type_clean"] == "income"]
+            .groupby("month")["amount"]
+            .sum()
+        )
+
+        monthly_expenses = (
+            monthly[monthly["type_clean"] == "expense"]
+            .groupby("month")["amount"]
+            .sum()
+        )
+
+        months = sorted(
+            set(monthly_income.index)
+            | set(monthly_expenses.index)
+        )
+
+        if not months:
+            return (
+                "There is not enough monthly transaction data "
+                "to estimate next month's savings."
+            )
+
+        average_monthly_income = (
+            float(monthly_income.reindex(months, fill_value=0).mean())
+        )
+        average_monthly_expenses = (
+            float(monthly_expenses.reindex(months, fill_value=0).mean())
+        )
+        projected_savings = (
+            average_monthly_income - average_monthly_expenses
+        )
+
+        return (
+            "### 🔮 Next-Month Savings Projection\n\n"
+            "| Metric | Estimated Value |\n"
+            "|---|---:|\n"
+            f"| 💵 Average monthly income | ₹{average_monthly_income:,.2f} |\n"
+            f"| 💸 Average monthly expenses | ₹{average_monthly_expenses:,.2f} |\n"
+            f"| 💰 Estimated monthly savings | ₹{projected_savings:,.2f} |\n\n"
+            "> This is a simple historical-average projection, not a "
+            "guarantee of future income or expenses."
+        )
+
+    # --------------------------------------------------------
+    # Expense analysis
+    # --------------------------------------------------------
+
+    if intent == "expense_analysis":
+        if expenses_df.empty:
+            return "There are no expense transactions available for analysis."
+
+        category_spending = (
+            expenses_df
+            .groupby("category")["amount"]
+            .sum()
+            .sort_values(ascending=False)
+        )
+
+        total_expenses = float(category_spending.sum())
+
+        if total_expenses <= 0:
+            return "There is no positive expense amount available for analysis."
+
+        top_categories = category_spending.head(3)
+
+        lines = []
+        for category, amount in top_categories.items():
+            percentage = float(amount) / total_expenses * 100
+            lines.append(
+                f"• **{category}** — ₹{float(amount):,.2f} "
+                f"({percentage:.1f}%)"
+            )
+
+        return (
+            "### 📊 Expense Analysis\n\n"
+            "| Category | Amount | Share of expenses |\n"
+            "|---|---:|---:|\n"
+            + "\n".join(
+                f"| {category} | ₹{float(amount):,.2f} | "
+                f"{float(amount) / total_expenses * 100:.1f}% |"
+                for category, amount in top_categories.items()
+            )
+            + "\n\n"
+            f"**Total recorded expenses:** ₹{total_expenses:,.2f}\n\n"
+            "These categories explain where most of your recorded "
+            "spending is concentrated. The data shows the main "
+            "contributors, but it cannot by itself determine the "
+            "personal reasons behind the spending."
+        )
+
+    # --------------------------------------------------------
+    # Category spending
+    # --------------------------------------------------------
+
+    if intent == "category":
+        if expenses_df.empty:
+            return "There are no expense transactions available."
+
+        category_spending = (
+            expenses_df
+            .groupby("category")["amount"]
+            .sum()
+            .sort_values(ascending=False)
+        )
+
+        if any(term in text for term in [
+            "biggest",
+            "highest",
+            "top",
+            "most",
+            "where am i spending",
+            "spending the most",
+            "should i reduce",
+            "which category should i reduce",
+            "reduce my spending",
+        ]):
+            category = str(category_spending.index[0])
+            amount = float(category_spending.iloc[0])
+            percentage = (
+                amount / expenses * 100
+                if expenses > 0
+                else 0.0
+            )
+
+            return (
+                "### 💡 Highest Spending Category\n\n"
+                "| Metric | Value |\n"
+                "|---|---:|\n"
+                f"| 📊 Category | **{category}** |\n"
+                f"| 💸 Amount | ₹{amount:,.2f} |\n"
+                f"| 📈 Share of expenses | {percentage:.1f}% |\n\n"
+                "This is the first category you could review if you "
+                "want to reduce spending."
+            )
+
+        return (
+            "### 📊 Spending by Category\n\n"
+            "| Category | Amount |\n"
+            "|---|---:|\n"
+            + "\n".join(
+                f"| {category} | ₹{float(amount):,.2f} |"
+                for category, amount in category_spending.items()
+            )
+        )
+
+    # --------------------------------------------------------
+    # ML prediction
+    # --------------------------------------------------------
+
+    if intent == "prediction":
+        try:
+            prediction = get_prediction()
+            predicted = float(
+                prediction.get(
+                    "predicted_expense",
+                    prediction.get("prediction", 0),
+                )
+            )
+
+            return (
+                f"Your predicted next expense is "
+                f"approximately ₹{predicted:,.2f}."
+            )
+        except Exception:
+            return "Expense prediction is currently unavailable."
+
+    # --------------------------------------------------------
+    # Anomaly detection
+    # --------------------------------------------------------
+
+    if intent == "anomaly":
+        try:
+            anomalies = get_anomalies()
+            count = (
+                len(anomalies)
+                if anomalies is not None
+                else 0
+            )
+
+            return (
+                f"I detected {count} unusual expense "
+                f"transaction(s) using the anomaly detection model."
+            )
+        except Exception:
+            return "Anomaly detection results are currently unavailable."
+
+    # --------------------------------------------------------
+    # General questions -> local semantic RAG
+    # --------------------------------------------------------
+
+    if intent in {"general", "advice"}:
+        try:
+            # Load semantic RAG only when the user actually asks a
+            # knowledge-base question. This avoids loading
+            # SentenceTransformer/Transformers during login.
+            from src.rag_engine import (
+                NO_CONTEXT_MESSAGE,
+                format_context,
+                format_sources,
+                retrieve_chunks,
+            )
+
+            # The retriever already drops chunks below its per-mode
+            # relevance threshold, so no further filtering is needed here.
+            rag_chunks = retrieve_chunks(question, top_k=3)
+            rag_context = format_context(rag_chunks)
+
+            if rag_context != NO_CONTEXT_MESSAGE:
+                try:
+                    reply = answer_with_llm(
+                        question,
+                        df,
+                        retrieved_context=rag_context,
+                    )
+                    return f"{reply}\n\n{format_sources(rag_chunks)}"
+                except Exception:
+                    # Keep the retrieved material available if the live model fails.
+                    return (
+                        "📚 **Finlytic AI Knowledge Base**\n\n"
+                        "Relevant local reference material:\n\n"
+                        f"{rag_context}\n\n"
+                        "The language model could not generate a response, "
+                        "so the retrieved passages are shown directly."
+                    )
+        except Exception:
+            pass
+
+    # --------------------------------------------------------
+    # General/advice fallback -> local/mock/real LLM
+    # --------------------------------------------------------
+
+    try:
+        return answer_with_llm(
+            question,
+            df,
+        )
+    except Exception:
+        return module_answer_question(question)
+
+
+
+# ============================================================
+# SIDEBAR
+# ============================================================
+
+st.sidebar.markdown(
+    """
+    <div class="finance-brand">
+        <div class="finance-brand-title">💰 Finlytic<span>AI</span></div>
+        <div class="finance-brand-subtitle">Personal Finance Command Center</div>
+    </div>
+    """,
+    unsafe_allow_html=True,
+)
+
+
+st.sidebar.markdown(
+    f"""
+<div style="background:#101C2D;border:1px solid #26374D;border-radius:14px;padding:12px;margin:4px 0 12px;">
+<div style="font-size:10px;color:#94A3B8;font-weight:700;letter-spacing:.08em;">SIGNED IN AS</div>
+<div style="font-size:14px;font-weight:800;color:#F8FAFC;margin-top:4px;">👤 {html.escape(str(st.session_state.user_name))}</div>
+<div style="font-size:11px;color:#94A3B8;margin-top:3px;word-break:break-word;">{html.escape(str(st.session_state.user_email))}</div>
+</div>
+""",
+    unsafe_allow_html=True,
+)
+
+if st.sidebar.button(
+    "🚪 Logout",
+    width="stretch",
+    key="logout_button",
+):
+    clear_current_user()
+    for key in [
+        "authenticated",
+        "user_id",
+        "user_name",
+        "user_email",
+        "chat_history",
+        "reset_code_generated",
+        "dev_reset_code",
+        "reset_email",
+    ]:
+        st.session_state.pop(key, None)
+    st.rerun()
+st.sidebar.markdown('<div class="sidebar-section">NAVIGATION</div>', unsafe_allow_html=True)
+
+page = st.sidebar.radio(
+    "Go to",
+    [
+        "🏠 Dashboard",
+        "💳 Transactions",
+        "📊 Analysis",
+        "💰 Budget",
+        "🤖 AI Advisor",
+        "💬 Finance Chat",
+        "🚨 Anomaly Detection",
+    ],
+    key="main_navigation",
+)
+
+
+# ============================================================
+# DASHBOARD
+# ============================================================
+
+if page == "🏠 Dashboard":
+    from src.dashboard_ui import render_dashboard
+
+    render_dashboard(transactions_df, get_prediction, st.session_state.get("user_name", ""))
+
+
+# ============================================================
+# TRANSACTIONS - CRUD
+# ============================================================
+
+elif page == "💳 Transactions":
+
+    st.markdown(
+        """
+<div class="hero">
+<h1>💳 Transactions</h1>
+<p>Manage your income and expenses with a clear view of every transaction.</p>
+</div>
+""",
+        unsafe_allow_html=True,
+    )
+
+    if "transaction_mode" not in st.session_state:
+        st.session_state.transaction_mode = "view"
+    if "editing_transaction_id" not in st.session_state:
+        st.session_state.editing_transaction_id = None
+    if "delete_transaction_id" not in st.session_state:
+        st.session_state.delete_transaction_id = None
+
+    # Refresh from SQLite so CRUD changes are immediately visible.
+    transactions_df = get_transactions()
+
+    # --------------------------------------------------------
+    # SUMMARY CARDS
+    # --------------------------------------------------------
+    if transactions_df.empty:
+        total_income = total_expenses = 0.0
+        transaction_count = 0
+        balance = 0.0
+    else:
+        income_mask = transactions_df["type"].astype(str).str.lower().eq("income")
+        expense_mask = transactions_df["type"].astype(str).str.lower().eq("expense")
+        total_income = float(transactions_df.loc[income_mask, "amount"].sum())
+        total_expenses = float(transactions_df.loc[expense_mask, "amount"].sum())
+        transaction_count = int(len(transactions_df))
+        balance = total_income - total_expenses
+
+    summary_cols = st.columns(4)
+    summary_data = [
+        ("TOTAL INCOME", f"₹{total_income:,.2f}", "green", "💚"),
+        ("TOTAL EXPENSES", f"₹{total_expenses:,.2f}", "red", "💸"),
+        ("NET BALANCE", f"₹{balance:,.2f}", "blue", "💰"),
+        ("TRANSACTIONS", f"{transaction_count:,}", "purple", "🧾"),
+    ]
+
+    for col, (label, value, accent, icon) in zip(summary_cols, summary_data):
+        with col:
+            st.markdown(
+                f"""
+<div class="transaction-summary {accent}">
+    <div class="label">{icon} {label}</div>
+    <div class="value">{value}</div>
+</div>
+""",
+                unsafe_allow_html=True,
+            )
+
+    st.markdown("<div style='height:8px'></div>", unsafe_allow_html=True)
+
+    # --------------------------------------------------------
+    # ACTION BAR
+    # --------------------------------------------------------
+    action_col, info_col = st.columns([1, 3])
+    with action_col:
+        if st.button(
+            "➕ Add Transaction",
+            key="add_transaction_button",
+            width="stretch",
+        ):
+            st.session_state.transaction_mode = "add"
+            st.session_state.editing_transaction_id = None
+            st.session_state.delete_transaction_id = None
+            st.rerun()
+    with info_col:
+        st.markdown(
+            "<div style='padding:9px 2px;color:#94A3B8;font-size:13px;'>"
+            "Add income or expenses, then use the filters below to find and manage records."
+            "</div>",
+            unsafe_allow_html=True,
+        )
+
+    # --------------------------------------------------------
+    # ADD / EDIT FORM
+    # --------------------------------------------------------
+    edit_row = None
+    if (
+        st.session_state.transaction_mode == "edit"
+        and st.session_state.editing_transaction_id is not None
+    ):
+        edit_match = transactions_df[
+            transactions_df["id"] == st.session_state.editing_transaction_id
+        ]
+        if not edit_match.empty:
+            edit_row = edit_match.iloc[0]
+        else:
+            st.session_state.transaction_mode = "view"
+            st.session_state.editing_transaction_id = None
+
+    if st.session_state.transaction_mode in ("add", "edit"):
+        if edit_row is None:
+            form_title = "➕ Add New Transaction"
+            default_date = pd.Timestamp.today().date()
+            default_type = "Expense"
+            default_category = "Other"
+            default_description = ""
+            default_amount = 0.01
+            default_payment = "UPI"
+        else:
+            form_title = "✏️ Edit Transaction"
+            default_date = pd.to_datetime(edit_row["date"]).date()
+            default_type = str(edit_row["type"])
+            default_category = str(edit_row["category"])
+            default_description = "" if pd.isna(edit_row["description"]) else str(edit_row["description"])
+            default_amount = float(edit_row["amount"])
+            default_payment = "UPI" if pd.isna(edit_row["payment_method"]) else str(edit_row["payment_method"])
+
+        categories = [
+            "Food", "Travel", "Shopping", "Bills", "Entertainment",
+            "Health", "Education", "Salary", "Investment", "Other",
+        ]
+        if default_category not in categories:
+            categories.append(default_category)
+
+        payment_methods = [
+            "UPI", "Cash", "Credit Card", "Debit Card", "Bank Transfer", "Other",
+        ]
+        if default_payment not in payment_methods:
+            payment_methods.append(default_payment)
+
+        st.markdown(
+            f"<div class='transaction-panel'><h3 style='margin:0;color:#F8FAFC'>{form_title}</h3>"
+            "<p style='margin:5px 0 0;color:#94A3B8;font-size:13px'>Enter the transaction details below.</p></div>",
+            unsafe_allow_html=True,
+        )
+
+        with st.form("transaction_form", clear_on_submit=False):
+            row1 = st.columns(3)
+            with row1[0]:
+                transaction_date = st.date_input("Date", value=default_date)
+            with row1[1]:
+                transaction_type = st.selectbox(
+                    "Type", ["Income", "Expense"],
+                    index=0 if default_type == "Income" else 1,
+                )
+            with row1[2]:
+                amount = st.number_input(
+                    "Amount (₹)", min_value=0.01, value=default_amount,
+                    step=100.0, format="%.2f",
+                )
+
+            row2 = st.columns(3)
+            with row2[0]:
+                category = st.selectbox(
+                    "Category", categories,
+                    index=categories.index(default_category),
+                )
+            with row2[1]:
+                payment_method = st.selectbox(
+                    "Payment Method", payment_methods,
+                    index=payment_methods.index(default_payment),
+                )
+            with row2[2]:
+                description = st.text_input(
+                    "Description", value=default_description,
+                    placeholder="e.g. Monthly salary or grocery shopping",
+                )
+
+            save_col, cancel_col = st.columns(2)
+            with save_col:
+                save_clicked = st.form_submit_button(
+                    "💾 Save Transaction", width="stretch", type="primary"
+                )
+            with cancel_col:
+                cancel_clicked = st.form_submit_button(
+                    "Cancel", width="stretch"
+                )
+
+        if cancel_clicked:
+            st.session_state.transaction_mode = "view"
+            st.session_state.editing_transaction_id = None
+            st.rerun()
+
+        if save_clicked:
+            try:
+                if edit_row is None:
+                    add_transaction(
+                        transaction_date, transaction_type, category,
+                        description, amount, payment_method,
+                    )
+                    success_message = "Transaction added successfully."
+                else:
+                    update_transaction(
+                        st.session_state.editing_transaction_id,
+                        transaction_date, transaction_type, category,
+                        description, amount, payment_method,
+                    )
+                    success_message = "Transaction updated successfully."
+
+                st.session_state.transaction_mode = "view"
+                st.session_state.editing_transaction_id = None
+                st.success(f"✅ {success_message}")
+                st.rerun()
+            except Exception as exc:
+                st.error(f"Unable to save transaction: {exc}")
+
+    # Refresh after a database mutation or form interaction.
+    transactions_df = get_transactions()
+
+    # --------------------------------------------------------
+    # DELETE CONFIRMATION
+    # --------------------------------------------------------
+    delete_id = st.session_state.delete_transaction_id
+    if delete_id is not None:
+        delete_match = transactions_df[transactions_df["id"] == delete_id]
+        if not delete_match.empty:
+            delete_row = delete_match.iloc[0]
+            description_text = (
+                str(delete_row["description"])
+                if pd.notna(delete_row["description"]) and str(delete_row["description"]).strip()
+                else str(delete_row["category"])
+            )
+            st.markdown(
+                "<div class='transaction-panel' style='border-color:rgba(239,68,68,.35);'>"
+                "<h3 style='margin:0;color:#FCA5A5'>🗑️ Delete Transaction</h3>"
+                f"<p style='color:#CBD5E1;margin:8px 0 0'>Delete <b>{description_text}</b> for "
+                f"<b>₹{float(delete_row['amount']):,.2f}</b>? This cannot be undone.</p></div>",
+                unsafe_allow_html=True,
+            )
+            confirm_col, cancel_col = st.columns(2)
+            with confirm_col:
+                if st.button(
+                    "🗑️ Yes, Delete", key="confirm_delete_transaction",
+                    width="stretch", type="primary",
+                ):
+                    try:
+                        delete_transaction(delete_id)
+                        st.session_state.delete_transaction_id = None
+                        st.success("✅ Transaction deleted successfully.")
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(f"Unable to delete transaction: {exc}")
+            with cancel_col:
+                if st.button(
+                    "Keep Transaction", key="cancel_delete_transaction",
+                    width="stretch",
+                ):
+                    st.session_state.delete_transaction_id = None
+                    st.rerun()
+        else:
+            st.session_state.delete_transaction_id = None
+
+    # --------------------------------------------------------
+    # FILTERS
+    # --------------------------------------------------------
+    st.markdown("### 🔎 Find a Transaction")
+    st.markdown("<div class='transaction-toolbar'>", unsafe_allow_html=True)
+
+    filter_cols = st.columns([2.0, 1.0, 1.2, 1.2])
+    with filter_cols[0]:
+        search_text = st.text_input(
+            "Search", placeholder="Search description or category...",
+            key="transaction_search", label_visibility="collapsed",
+        )
+    with filter_cols[1]:
+        type_options = ["All Types"] + sorted(transactions_df["type"].dropna().astype(str).unique().tolist()) if not transactions_df.empty else ["All Types"]
+        selected_type = st.selectbox("Type", type_options, key="transaction_type_filter", label_visibility="collapsed")
+    with filter_cols[2]:
+        category_options = ["All Categories"] + sorted(transactions_df["category"].dropna().astype(str).unique().tolist()) if not transactions_df.empty else ["All Categories"]
+        selected_category = st.selectbox("Category", category_options, key="transaction_category_filter", label_visibility="collapsed")
+    with filter_cols[3]:
+        payment_options = ["All Methods"] + sorted(transactions_df["payment_method"].dropna().astype(str).unique().tolist()) if not transactions_df.empty else ["All Methods"]
+        selected_payment = st.selectbox("Payment", payment_options, key="transaction_payment_filter", label_visibility="collapsed")
+
+    date_col1, date_col2 = st.columns(2)
+    with date_col1:
+        use_date_filter = st.checkbox("Filter by date range", key="transaction_date_filter")
+    with date_col2:
+        if not transactions_df.empty:
+            min_date = pd.to_datetime(transactions_df["date"]).min().date()
+            max_date = pd.to_datetime(transactions_df["date"]).max().date()
+        else:
+            min_date = pd.Timestamp.today().date()
+            max_date = min_date
+        if use_date_filter:
+            date_range = st.date_input(
+                "Date range", value=(min_date, max_date),
+                min_value=min_date, max_value=max_date,
+                key="transaction_date_range", label_visibility="collapsed",
+            )
+        else:
+            date_range = None
+    st.markdown("</div>", unsafe_allow_html=True)
+
+    # Apply filters.
+    filtered_df = transactions_df.copy()
+    if not filtered_df.empty:
+        if search_text.strip():
+            needle = search_text.strip().lower()
+            search_blob = (
+                filtered_df["description"].fillna("").astype(str).str.lower()
+                + " " + filtered_df["category"].fillna("").astype(str).str.lower()
+                + " " + filtered_df["payment_method"].fillna("").astype(str).str.lower()
+            )
+            filtered_df = filtered_df[search_blob.str.contains(needle, regex=False)]
+        if selected_type != "All Types":
+            filtered_df = filtered_df[filtered_df["type"] == selected_type]
+        if selected_category != "All Categories":
+            filtered_df = filtered_df[filtered_df["category"] == selected_category]
+        if selected_payment != "All Methods":
+            filtered_df = filtered_df[filtered_df["payment_method"] == selected_payment]
+        if use_date_filter and date_range:
+            if isinstance(date_range, tuple) and len(date_range) == 2:
+                start_date, end_date = date_range
+                dates = pd.to_datetime(filtered_df["date"]).dt.date
+                filtered_df = filtered_df[(dates >= start_date) & (dates <= end_date)]
+
+    # --------------------------------------------------------
+    # TRANSACTION TABLE
+    # --------------------------------------------------------
+    st.markdown("### 📋 Transaction History")
+
+    if filtered_df.empty:
+        st.info("No transactions match the current filters.")
+    else:
+        table_df = filtered_df.copy()
+        table_df["Date"] = pd.to_datetime(table_df["date"]).dt.strftime("%d %b %Y")
+        table_df["Type"] = table_df["type"].astype(str)
+        table_df["Category"] = table_df["category"].astype(str)
+        table_df["Description"] = table_df["description"].fillna("—").astype(str)
+        table_df["Amount"] = table_df.apply(
+            lambda row: f"+₹{float(row['amount']):,.2f}" if row["type"] == "Income" else f"-₹{float(row['amount']):,.2f}",
+            axis=1,
+        )
+        table_df["Payment"] = table_df["payment_method"].fillna("—").astype(str)
+        table_df = table_df[["id", "Date", "Type", "Category", "Description", "Amount", "Payment"]]
+        table_df = table_df.rename(columns={"id": "ID"})
+
+        st.dataframe(
+            table_df,
+            width="stretch",
+            hide_index=True,
+            column_config={
+                "ID": st.column_config.NumberColumn("ID", width="small"),
+                "Date": st.column_config.TextColumn("Date", width="medium"),
+                "Type": st.column_config.TextColumn("Type", width="small"),
+                "Category": st.column_config.TextColumn("Category", width="medium"),
+                "Description": st.column_config.TextColumn("Description", width="large"),
+                "Amount": st.column_config.TextColumn("Amount", width="medium"),
+                "Payment": st.column_config.TextColumn("Payment", width="medium"),
+            },
+        )
+
+        st.caption(f"Showing {len(filtered_df):,} of {len(transactions_df):,} transactions.")
+
+        # ----------------------------------------------------
+        # MANAGE SELECTED TRANSACTION
+        # ----------------------------------------------------
+        st.markdown("### ⚙️ Manage Selected Transaction")
+
+        option_ids = filtered_df["id"].astype(int).tolist()
+        option_labels = {}
+        for _, row in filtered_df.iterrows():
+            desc = str(row["description"]) if pd.notna(row["description"]) and str(row["description"]).strip() else str(row["category"])
+            label = f"#{int(row['id'])} · {pd.to_datetime(row['date']).strftime('%d %b')} · {row['type']} · {desc} · ₹{float(row['amount']):,.2f}"
+            option_labels[int(row["id"])] = label
+
+        selected_id = st.selectbox(
+            "Select a transaction",
+            option_ids,
+            key="selected_transaction",
+            format_func=lambda value: option_labels.get(int(value), str(value)),
+        )
+
+        edit_col, delete_col = st.columns(2)
+        with edit_col:
+            if st.button(
+                "✏️ Edit Selected", key="edit_transaction",
+                width="stretch", type="primary",
+            ):
+                st.session_state.transaction_mode = "edit"
+                st.session_state.editing_transaction_id = int(selected_id)
+                st.session_state.delete_transaction_id = None
+                st.rerun()
+        with delete_col:
+            if st.button(
+                "🗑️ Delete Selected", key="delete_transaction",
+                width="stretch",
+            ):
+                st.session_state.delete_transaction_id = int(selected_id)
+                st.session_state.transaction_mode = "view"
+                st.rerun()
+
+    st.caption(
+        "Transactions are stored in the application's SQLite database. "
+        "Permanent multi-user cloud storage can be added later."
+    )
+
+
+# ============================================================
+# ANALYSIS
+# ============================================================
+
+elif page == "📊 Analysis":
+
+    st.markdown(
+        """
+<div class="hero">
+    <div>
+        <div class="hero-kicker">FINLYTIC AI • SPENDING INTELLIGENCE</div>
+        <h1>📊 Financial Analytics</h1>
+        <p>Explore spending patterns, cash flow and the categories driving your expenses.</p>
+    </div>
+    <div class="hero-chip">● ANALYTICS OVERVIEW</div>
+</div>
+""",
+        unsafe_allow_html=True,
+    )
+
+    if transactions_df.empty:
+        st.info("No financial data available yet. Add transactions to start analyzing your finances.")
+    else:
+        analysis_df = transactions_df.copy()
+        analysis_df["date"] = pd.to_datetime(analysis_df["date"], errors="coerce")
+        analysis_df["amount"] = pd.to_numeric(analysis_df["amount"], errors="coerce").fillna(0)
+        analysis_df["type_clean"] = analysis_df["type"].astype(str).str.strip().str.lower()
+
+        # ----------------------------------------------------
+        # FILTERS
+        # ----------------------------------------------------
+        st.markdown('<div class="ui-card-title">🔎 Explore your data</div>', unsafe_allow_html=True)
+        f1, f2, f3 = st.columns([1.1, 1.1, 1.4], gap="medium")
+
+        with f1:
+            analysis_type = st.selectbox(
+                "Transaction type",
+                ["All", "Income", "Expense"],
+                key="analysis_type_filter",
+            )
+
+        with f2:
+            category_options = ["All"] + sorted(
+                analysis_df["category"].dropna().astype(str).unique().tolist()
+            )
+            analysis_category = st.selectbox(
+                "Category",
+                category_options,
+                key="analysis_category_filter",
+            )
+
+        with f3:
+            valid_dates = analysis_df["date"].dropna()
+            if not valid_dates.empty:
+                min_date = valid_dates.min().date()
+                max_date = valid_dates.max().date()
+                analysis_dates = st.date_input(
+                    "Date range",
+                    value=(min_date, max_date),
+                    min_value=min_date,
+                    max_value=max_date,
+                    key="analysis_date_range",
+                )
+            else:
+                analysis_dates = ()
+
+        filtered = analysis_df.copy()
+
+        if analysis_type != "All":
+            filtered = filtered[filtered["type_clean"] == analysis_type.lower()]
+
+        if analysis_category != "All":
+            filtered = filtered[filtered["category"].astype(str) == analysis_category]
+
+        if isinstance(analysis_dates, tuple) and len(analysis_dates) == 2:
+            start_date, end_date = analysis_dates
+            filtered = filtered[
+                (filtered["date"].dt.date >= start_date)
+                & (filtered["date"].dt.date <= end_date)
+            ]
+
+        # ----------------------------------------------------
+        # KPI SUMMARY
+        # ----------------------------------------------------
+        income = float(filtered.loc[filtered["type_clean"] == "income", "amount"].sum())
+        expenses = float(filtered.loc[filtered["type_clean"] == "expense", "amount"].sum())
+        savings = income - expenses
+        savings_rate = (savings / income * 100) if income > 0 else 0
+        expense_rows = filtered[filtered["type_clean"] == "expense"]
+        avg_expense = float(expense_rows["amount"].mean()) if not expense_rows.empty else 0
+
+        k1, k2, k3, k4 = st.columns(4, gap="medium")
+        with k1:
+            st.markdown(f"<div class='kpi-card kpi-income'><div class='kpi-top'><span class='kpi-icon'>💵</span><span class='kpi-label'>INCOME</span></div><div class='kpi-value'>₹{income:,.0f}</div><div class='kpi-meta'>Filtered income</div></div>", unsafe_allow_html=True)
+        with k2:
+            st.markdown(f"<div class='kpi-card kpi-expense'><div class='kpi-top'><span class='kpi-icon'>💸</span><span class='kpi-label'>EXPENSES</span></div><div class='kpi-value'>₹{expenses:,.0f}</div><div class='kpi-meta'>{len(expense_rows)} expense records</div></div>", unsafe_allow_html=True)
+        with k3:
+            saving_class = "negative" if savings < 0 else ""
+            st.markdown(f"<div class='kpi-card kpi-saving {saving_class}'><div class='kpi-top'><span class='kpi-icon'>💰</span><span class='kpi-label'>NET SAVINGS</span></div><div class='kpi-value'>₹{savings:,.0f}</div><div class='kpi-meta'>Income minus expenses</div></div>", unsafe_allow_html=True)
+        with k4:
+            st.markdown(f"<div class='kpi-card kpi-rate'><div class='kpi-top'><span class='kpi-icon'>📈</span><span class='kpi-label'>SAVINGS RATE</span></div><div class='kpi-value'>{savings_rate:.1f}%</div><div class='kpi-meta'>Average expense ₹{avg_expense:,.0f}</div></div>", unsafe_allow_html=True)
+
+        if filtered.empty:
+            st.warning("No transactions match the selected filters.")
+        else:
+            plot_bg = "rgba(0,0,0,0)"
+            grid_color = "rgba(148,163,184,0.14)"
+            text_color = "#CBD5E1"
+
+            # ------------------------------------------------
+            # CASH FLOW + CATEGORY BREAKDOWN
+            # ------------------------------------------------
+            c1, c2 = st.columns([1.55, 1], gap="medium")
+
+            with c1:
+                st.markdown('<div class="ui-card-title">📈 Cash Flow Trend</div>', unsafe_allow_html=True)
+                st.markdown('<div class="ui-card-subtitle">Monthly income and expenses in the selected period</div>', unsafe_allow_html=True)
+
+                trend_df = filtered.dropna(subset=["date"]).copy()
+                if not trend_df.empty:
+                    trend_df["month"] = trend_df["date"].dt.to_period("M").astype(str)
+                    monthly = trend_df.pivot_table(
+                        index="month", columns="type_clean", values="amount", aggfunc="sum", fill_value=0
+                    ).reset_index()
+                    if "income" not in monthly.columns:
+                        monthly["income"] = 0
+                    if "expense" not in monthly.columns:
+                        monthly["expense"] = 0
+                    monthly = monthly.sort_values("month")
+
+                    fig = go.Figure()
+                    fig.add_trace(go.Scatter(
+                        x=monthly["month"], y=monthly["income"], name="Income",
+                        mode="lines+markers", line=dict(color="#10B981", width=3), marker=dict(size=7)
+                    ))
+                    fig.add_trace(go.Scatter(
+                        x=monthly["month"], y=monthly["expense"], name="Expenses",
+                        mode="lines+markers", line=dict(color="#EF4444", width=3), marker=dict(size=7)
+                    ))
+                    fig.update_layout(
+                        height=330, margin=dict(l=10,r=10,t=10,b=10), paper_bgcolor=plot_bg,
+                        plot_bgcolor=plot_bg, font=dict(color=text_color),
+                        legend=dict(orientation="h", y=1.08, x=0),
+                        xaxis=dict(showgrid=False), yaxis=dict(showgrid=True, gridcolor=grid_color, tickprefix="₹")
+                    )
+                    st.plotly_chart(fig, width="stretch", config={"displayModeBar": False})
+                else:
+                    st.info("Date information is unavailable for a trend chart.")
+
+            with c2:
+                st.markdown('<div class="ui-card-title">🍩 Expense Breakdown</div>', unsafe_allow_html=True)
+                st.markdown('<div class="ui-card-subtitle">Where your money is going</div>', unsafe_allow_html=True)
+
+                category_data = expense_rows.groupby("category")["amount"].sum().sort_values(ascending=False)
+                if not category_data.empty:
+                    fig = go.Figure(go.Pie(
+                        labels=category_data.index,
+                        values=category_data.values,
+                        hole=0.62,
+                        textinfo="percent",
+                        hovertemplate="%{label}<br>₹%{value:,.2f}<extra></extra>",
+                        marker=dict(line=dict(color="#111827", width=3)),
+                    ))
+                    fig.update_layout(
+                        height=330, margin=dict(l=5,r=5,t=10,b=5), paper_bgcolor=plot_bg,
+                        plot_bgcolor=plot_bg, font=dict(color=text_color), showlegend=True,
+                        legend=dict(font=dict(size=11))
+                    )
+                    st.plotly_chart(fig, width="stretch", config={"displayModeBar": False})
+                else:
+                    st.info("No expense data for the selected filters.")
+
+            # ------------------------------------------------
+            # CATEGORY RANKING + MONEY FLOW
+            # ------------------------------------------------
+            c3, c4 = st.columns([1, 1.55], gap="medium")
+
+            with c3:
+                st.markdown('<div class="ui-card-title">🏆 Top Spending Categories</div>', unsafe_allow_html=True)
+                st.markdown('<div class="ui-card-subtitle">Highest expense categories for the selected period</div>', unsafe_allow_html=True)
+                category_data = expense_rows.groupby("category")["amount"].sum().sort_values(ascending=False)
+                if not category_data.empty:
+                    top_total = float(category_data.sum())
+                    for category, amount in category_data.head(6).items():
+                        pct = (float(amount) / top_total * 100) if top_total else 0
+                        st.markdown(
+                            f"<div style='margin:12px 0;'><div style='display:flex;justify-content:space-between;color:#E2E8F0;font-size:13px;font-weight:700;'><span>{category}</span><span>₹{amount:,.0f}</span></div><div style='height:7px;background:#1F2937;border-radius:99px;margin-top:7px;overflow:hidden;'><div style='width:{min(pct,100):.1f}%;height:100%;background:linear-gradient(90deg,#8B5CF6,#3B82F6);border-radius:99px;'></div></div><div style='color:#94A3B8;font-size:11px;margin-top:4px;'>{pct:.1f}% of expenses</div></div>",
+                            unsafe_allow_html=True,
+                        )
+                else:
+                    st.info("No category data available.")
+
+            with c4:
+                st.markdown('<div class="ui-card-title">💸 Income vs Expenses</div>', unsafe_allow_html=True)
+                st.markdown('<div class="ui-card-subtitle">A direct comparison of money received and money spent</div>', unsafe_allow_html=True)
+                flow = pd.DataFrame({"Type": ["Income", "Expenses"], "Amount": [income, expenses]})
+                fig = px.bar(
+                    flow, x="Type", y="Amount", text="Amount",
+                    color="Type", color_discrete_map={"Income":"#10B981", "Expenses":"#EF4444"}
+                )
+                fig.update_traces(texttemplate="₹%{text:,.0f}", textposition="outside")
+                fig.update_layout(
+                    height=300, margin=dict(l=10,r=10,t=15,b=10), paper_bgcolor=plot_bg,
+                    plot_bgcolor=plot_bg, font=dict(color=text_color), showlegend=False,
+                    xaxis=dict(showgrid=False), yaxis=dict(showgrid=True, gridcolor=grid_color, tickprefix="₹")
+                )
+                st.plotly_chart(fig, width="stretch", config={"displayModeBar": False})
+
+            # ------------------------------------------------
+            # ANALYTICAL TAKEAWAY
+            # ------------------------------------------------
+            category_data = expense_rows.groupby("category")["amount"].sum().sort_values(ascending=False)
+            top_category = str(category_data.index[0]) if not category_data.empty else "N/A"
+            top_amount = float(category_data.iloc[0]) if not category_data.empty else 0
+            top_pct = (top_amount / expenses * 100) if expenses > 0 else 0
+
+            if savings >= 0:
+                health_title = "Positive cash flow"
+                health_text = "Recorded income is currently higher than recorded expenses."
+                health_icon = "🟢"
+            else:
+                health_title = "Negative cash flow"
+                health_text = "Recorded expenses are currently higher than recorded income."
+                health_icon = "🔴"
+
+            st.markdown('<div class="section-head">💡 Financial Takeaways</div>', unsafe_allow_html=True)
+            st.markdown('<div class="section-caption">Quick signals derived from the transactions in your selected view.</div>', unsafe_allow_html=True)
+            q1, q2, q3 = st.columns(3, gap="medium")
+
+            with q1:
+                st.markdown(f"<div class='insight-card'><div class='insight-icon'>🏆</div><div class='insight-title'>Top category</div><div class='insight-text'><b>{top_category}</b> accounts for {top_pct:.1f}% of filtered expenses (₹{top_amount:,.0f}).</div></div>", unsafe_allow_html=True)
+            with q2:
+                st.markdown(f"<div class='insight-card'><div class='insight-icon'>{health_icon}</div><div class='insight-title'>{health_title}</div><div class='insight-text'>{health_text}</div></div>", unsafe_allow_html=True)
+            with q3:
+                st.markdown(f"<div class='insight-card'><div class='insight-icon'>🧾</div><div class='insight-title'>{len(filtered)} records analyzed</div><div class='insight-text'>Filters can be changed above to investigate a different slice of your financial data.</div></div>", unsafe_allow_html=True)
+
+# ============================================================
+# BUDGET
+# ============================================================
+
+elif page == "💰 Budget":
+
+    st.markdown(
+        """
+<div class="hero">
+<h1>💰 Budget Health</h1>
+<p>Track planned spending, actual expenses and how much room you have left.</p>
+</div>
+""",
+        unsafe_allow_html=True,
+    )
+
+    try:
+        budgets_df = get_budgets()
+
+        if budgets_df.empty:
+            st.warning("No budget data available.")
+        else:
+            expenses_df = transactions_df[
+                transactions_df["type"] == "Expense"
+            ].copy()
+
+            # Budgets are MONTHLY limits, so they must be compared with one
+            # month of spending - never with lifetime totals.
+            expenses_df["_month"] = (
+                pd.to_datetime(expenses_df["date"], errors="coerce")
+                .dt.to_period("M").astype(str)
+            )
+            current_month = pd.Timestamp.today().strftime("%Y-%m")
+            month_options = sorted(
+                {m for m in expenses_df["_month"] if m != "NaT"} | {current_month},
+                reverse=True,
+            )
+            selected_month = st.selectbox(
+                "Budget month",
+                month_options,
+                index=month_options.index(current_month),
+                help="Budgets are monthly limits; spending shown is for this month only.",
+            )
+            period_expenses = expenses_df[expenses_df["_month"] == selected_month]
+
+            if period_expenses.empty:
+                spent_df = pd.DataFrame(columns=["category", "amount"])
+            else:
+                spent_df = (
+                    period_expenses.groupby("category")["amount"]
+                    .sum()
+                    .reset_index()
+                )
+
+            budget_df = budgets_df.merge(spent_df, on="category", how="left")
+            budget_df["amount"] = budget_df["amount"].fillna(0)
+            budget_df["remaining"] = budget_df["budget"] - budget_df["amount"]
+            budget_df["usage_pct"] = budget_df.apply(
+                lambda row: (row["amount"] / row["budget"] * 100)
+                if row["budget"] > 0 else 0,
+                axis=1,
+            )
+            budget_df["status"] = budget_df.apply(
+                lambda row: (
+                    "Over Budget" if row["amount"] > row["budget"]
+                    else "Near Limit" if row["usage_pct"] >= 80
+                    else "Within Budget"
+                ),
+                axis=1,
+            )
+
+            total_budget = float(budget_df["budget"].sum())
+            total_spent = float(budget_df["amount"].sum())
+            total_remaining = total_budget - total_spent
+            overall_usage = (total_spent / total_budget * 100) if total_budget > 0 else 0
+            over_count = int((budget_df["status"] == "Over Budget").sum())
+            near_count = int((budget_df["status"] == "Near Limit").sum())
+
+            k1, k2, k3, k4 = st.columns(4)
+            with k1:
+                st.markdown(f"""<div class="kpi-card green"><div class="kpi-label">💰 TOTAL BUDGET</div><div class="kpi-value">₹{total_budget:,.2f}</div><div class="kpi-sub">Planned across {len(budget_df)} categories</div></div>""", unsafe_allow_html=True)
+            with k2:
+                st.markdown(f"""<div class="kpi-card red"><div class="kpi-label">💸 SPENT IN {selected_month}</div><div class="kpi-value">₹{total_spent:,.2f}</div><div class="kpi-sub">{overall_usage:.1f}% of budgeted-category limits</div></div>""", unsafe_allow_html=True)
+            with k3:
+                cls = "blue" if total_remaining >= 0 else "red"
+                label = "REMAINING" if total_remaining >= 0 else "OVER BUDGET"
+                subtext = "Remaining across all categories" if total_remaining >= 0 else "Combined amount above category budgets"
+                st.markdown(f"""<div class="kpi-card {cls}"><div class="kpi-label">📌 {label}</div><div class="kpi-value">₹{abs(total_remaining):,.2f}</div><div class="kpi-sub">{subtext}</div></div>""", unsafe_allow_html=True)
+            with k4:
+                st.markdown(f"""<div class="kpi-card orange"><div class="kpi-label">⚠️ ATTENTION NEEDED</div><div class="kpi-value">{over_count + near_count}</div><div class="kpi-sub">{over_count} over · {near_count} near limit</div></div>""", unsafe_allow_html=True)
+
+            st.markdown("<div style='height:18px'></div>", unsafe_allow_html=True)
+
+            left, right = st.columns([1.25, 1])
+
+            with left:
+                st.markdown("""<div class="ui-card"><div class="ui-card-title">📊 Budget vs Actual</div><div class="ui-card-subtitle">Compare your planned limit with current spending.</div>""", unsafe_allow_html=True)
+                chart_df = budget_df[["category", "budget", "amount"]].copy()
+                fig = go.Figure()
+                fig.add_trace(go.Bar(name="Budget", x=chart_df["category"], y=chart_df["budget"], marker_color="#3B82F6"))
+                fig.add_trace(go.Bar(name="Actual", x=chart_df["category"], y=chart_df["amount"], marker_color="#EF4444"))
+                fig.update_layout(
+                    barmode="group", height=360, margin=dict(l=10,r=10,t=25,b=10),
+                    paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+                    font=dict(color="#D7E0EB"), legend=dict(orientation="h", y=1.08, x=0),
+                    xaxis=dict(showgrid=False), yaxis=dict(showgrid=True, gridcolor="#1F2937", tickprefix="₹"),
+                )
+                st.plotly_chart(fig, width="stretch", config={"displayModeBar": False})
+                st.markdown("</div>", unsafe_allow_html=True)
+
+            with right:
+                st.markdown("""<div class="ui-card"><div class="ui-card-title">🎯 Overall Budget Usage</div><div class="ui-card-subtitle">How much of your total planned budget has been used.</div>""", unsafe_allow_html=True)
+                progress = min(max(overall_usage / 100, 0), 1)
+                st.progress(progress)
+                st.markdown(f"<div style='font-size:34px;font-weight:800;color:#F9FAFB;margin-top:10px'>{overall_usage:.1f}%</div><div style='color:#9CA3AF;margin-top:4px'>₹{total_spent:,.2f} spent of ₹{total_budget:,.2f}</div>", unsafe_allow_html=True)
+                if over_count:
+                    st.error(f"{over_count} categor{'y' if over_count == 1 else 'ies'} exceeded the budget.")
+                elif near_count:
+                    st.warning(f"{near_count} categor{'y' if near_count == 1 else 'ies'} are near their limits.")
+                else:
+                    st.success("All categories are currently within budget.")
+                st.markdown("</div>", unsafe_allow_html=True)
+
+            st.markdown("<div class='section-head'>🗂️ Category Budgets</div><div class='section-caption'>A quick view of every category and its current budget health.</div>", unsafe_allow_html=True)
+
+            cols = st.columns(3)
+            for i, (_, row) in enumerate(budget_df.iterrows()):
+                usage = max(float(row["usage_pct"]), 0)
+                progress_value = min(usage / 100, 1)
+                status = row["status"]
+                if status == "Over Budget":
+                    accent, icon = "#EF4444", "🔴"
+                elif status == "Near Limit":
+                    accent, icon = "#F59E0B", "🟠"
+                else:
+                    accent, icon = "#10B981", "🟢"
+                with cols[i % 3]:
+                    st.markdown(f"""
+                    <div class="ui-card" style="border-top:3px solid {accent}; min-height:175px;">
+                        <div style="display:flex;justify-content:space-between;align-items:center;">
+                            <div class="ui-card-title">{icon} {row['category']}</div>
+                            <div style="color:{accent};font-size:12px;font-weight:800;">{usage:.0f}%</div>
+                        </div>
+                        <div style="margin-top:16px;font-size:22px;font-weight:800;color:#F9FAFB;">₹{row['amount']:,.2f} <span style="font-size:12px;color:#9CA3AF;font-weight:500;">/ ₹{row['budget']:,.2f}</span></div>
+                        <div style="height:7px;background:#243244;border-radius:999px;margin-top:14px;overflow:hidden;">
+                            <div style="width:{min(usage,100):.1f}%;height:100%;background:{accent};border-radius:999px;"></div>
+                        </div>
+                        <div style="margin-top:10px;color:#9CA3AF;font-size:12px;">{('₹' + format(abs(row['remaining']), ',.2f') + ' remaining') if row['remaining'] >= 0 else '₹' + format(abs(row['remaining']), ',.2f') + ' over limit'}</div>
+                    </div>
+                    """, unsafe_allow_html=True)
+
+            st.markdown("<div class='section-head'>📋 Budget Details</div>", unsafe_allow_html=True)
+            display_budget = budget_df[["category", "budget", "amount", "remaining", "status"]].copy()
+            display_budget["budget"] = display_budget["budget"].map(lambda x: f"₹{x:,.2f}")
+            display_budget["amount"] = display_budget["amount"].map(lambda x: f"₹{x:,.2f}")
+            display_budget["remaining"] = display_budget["remaining"].map(lambda x: f"₹{x:,.2f}")
+            display_budget.columns = ["Category", "Budget", "Actual Spending", "Remaining", "Status"]
+            st.dataframe(display_budget, width="stretch", hide_index=True)
+
+            # Show expense categories without a configured budget separately;
+            # they are intentionally excluded from the budgeted-category KPIs.
+            budgeted_categories = set(budgets_df["category"].dropna().astype(str))
+            unbudgeted_expenses = period_expenses[
+                ~period_expenses["category"].astype(str).isin(budgeted_categories)
+            ]
+            if not unbudgeted_expenses.empty:
+                unbudgeted_summary = (
+                    unbudgeted_expenses.groupby("category", as_index=False)["amount"]
+                    .sum().sort_values("amount", ascending=False)
+                )
+                unbudgeted_total = float(unbudgeted_summary["amount"].sum())
+                st.markdown("<div class='section-head'>🧾 Spending Without a Category Budget</div>", unsafe_allow_html=True)
+                st.caption(
+                    f"₹{unbudgeted_total:,.2f} of {selected_month} expenses are in categories without a configured budget. "
+                    "These amounts are excluded from the budgeted-category totals above."
+                )
+                unbudgeted_summary["amount"] = unbudgeted_summary["amount"].map(lambda value: f"₹{value:,.2f}")
+                unbudgeted_summary.columns = ["Unbudgeted Category", "Recorded Spending"]
+                st.dataframe(unbudgeted_summary, width="stretch", hide_index=True)
+
+            # ------------------------------------------------------------
+            # CATEGORY BUDGET CRUD
+            # ------------------------------------------------------------
+            from src.budget_manager import save_budget, delete_budget
+            with st.expander("⚙️ Manage Category Budgets", expanded=False):
+                st.caption("Create a new category budget or update an existing category's limit. Changes are saved to your account's database.")
+                with st.form("save_category_budget_form"):
+                    budget_category = st.text_input("Category", placeholder="e.g. Travel")
+                    budget_amount = st.number_input(
+                        "Budget amount (₹)", min_value=1.0, value=5000.0,
+                        step=500.0, format="%.2f",
+                    )
+                    save_budget_clicked = st.form_submit_button("Save / Update Budget", width="stretch")
+                if save_budget_clicked:
+                    try:
+                        save_budget(budget_category, budget_amount)
+                        st.success(f"Budget saved for {budget_category.strip()}.")
+                        st.rerun()
+                    except ValueError as exc:
+                        st.error(str(exc))
+                    except Exception as exc:
+                        st.error(f"Could not save budget: {exc}")
+
+                current_categories = budgets_df["category"].dropna().astype(str).tolist()
+                if current_categories:
+                    with st.form("delete_category_budget_form"):
+                        category_to_delete = st.selectbox("Category to delete", current_categories)
+                        delete_budget_clicked = st.form_submit_button("Delete Selected Budget", width="stretch")
+                    if delete_budget_clicked:
+                        try:
+                            if delete_budget(category_to_delete):
+                                st.success(f"Budget for {category_to_delete} deleted.")
+                                st.rerun()
+                            else:
+                                st.warning("That budget no longer exists.")
+                        except Exception as exc:
+                            st.error(f"Could not delete budget: {exc}")
+                else:
+                    st.info("There are no category budgets to delete yet.")
+
+            # ------------------------------------------------------------
+            # ACTUAL MONTHLY SPENDING HISTORY (NO SYNTHETIC BUDGET LIMITS)
+            # ------------------------------------------------------------
+            st.markdown(
+                "<div class='section-head'>📅 Monthly Spending History</div>"
+                "<div class='section-caption'>Actual recorded expenses by month and category. No illustrative limits are added to your financial data.</div>",
+                unsafe_allow_html=True,
+            )
+            monthly_expenses = expenses_df.copy()
+            if not monthly_expenses.empty:
+                monthly_expenses["date"] = pd.to_datetime(monthly_expenses["date"], errors="coerce")
+                monthly_expenses["amount"] = pd.to_numeric(monthly_expenses["amount"], errors="coerce")
+                monthly_expenses = monthly_expenses.dropna(subset=["date", "amount"])
+                if not monthly_expenses.empty:
+                    monthly_expenses["month"] = monthly_expenses["date"].dt.to_period("M").astype(str)
+                    monthly_totals = (
+                        monthly_expenses.groupby(["month", "category"], as_index=False)["amount"]
+                        .sum()
+                        .sort_values(["month", "amount"], ascending=[True, False])
+                    )
+                    monthly_chart = monthly_totals.pivot(
+                        index="month", columns="category", values="amount"
+                    ).fillna(0)
+                    monthly_fig = go.Figure()
+                    for category in monthly_chart.columns:
+                        monthly_fig.add_trace(go.Bar(
+                            name=str(category), x=monthly_chart.index,
+                            y=monthly_chart[category],
+                        ))
+                    monthly_fig.update_layout(
+                        barmode="stack", height=360,
+                        margin=dict(l=10, r=10, t=20, b=10),
+                        paper_bgcolor="rgba(0,0,0,0)",
+                        plot_bgcolor="rgba(0,0,0,0)",
+                        font=dict(color="#D7E0EB"),
+                        legend=dict(orientation="h", y=1.12, x=0),
+                        xaxis=dict(title="Month", showgrid=False),
+                        yaxis=dict(title="Recorded expenses", tickprefix="₹", gridcolor="#1F2937"),
+                    )
+                    st.plotly_chart(monthly_fig, width="stretch", config={"displayModeBar": False})
+                    monthly_summary = monthly_totals.groupby("month", as_index=False)["amount"].sum()
+                    monthly_summary["amount"] = monthly_summary["amount"].map(lambda value: f"₹{value:,.2f}")
+                    monthly_summary.columns = ["Month", "Recorded Expenses"]
+                    st.dataframe(monthly_summary, width="stretch", hide_index=True)
+            else:
+                st.info("Add expense transactions to see monthly spending history.")
+
+    except Exception as exc:
+        st.error(f"Budget analysis failed: {exc}")
+
+
+# ============================================================
+# AI ADVISOR
+# ============================================================
+
+elif page == "🤖 AI Advisor":
+
+    st.markdown(
+        '''
+<div class="hero">
+    <div>
+        <div class="hero-kicker">FINLYTIC AI • EXPLAINABLE FINANCIAL INSIGHTS</div>
+        <h1>🤖 Financial Advisor</h1>
+        <p>Understand your spending patterns and get practical recommendations from your current financial data.</p>
+    </div>
+    <div class="hero-chip">● RULE-BASED INSIGHTS</div>
+</div>
+''',
+        unsafe_allow_html=True,
+    )
+
+    if transactions_df.empty:
+        st.info("No financial data available yet. Add transactions to generate financial insights.")
+    else:
+        advisor_df = transactions_df.copy()
+        advisor_df["amount"] = pd.to_numeric(advisor_df["amount"], errors="coerce").fillna(0)
+        advisor_df["type_clean"] = advisor_df["type"].astype(str).str.strip().str.lower()
+
+        income = float(advisor_df.loc[advisor_df["type_clean"] == "income", "amount"].sum())
+        expenses_df = advisor_df[advisor_df["type_clean"] == "expense"].copy()
+        expenses = float(expenses_df["amount"].sum())
+        savings = income - expenses
+        savings_rate = (savings / income * 100) if income > 0 else 0
+
+        if not expenses_df.empty:
+            category_spending = (
+                expenses_df.groupby("category")["amount"]
+                .sum().sort_values(ascending=False)
+            )
+            highest_category = str(category_spending.index[0])
+            highest_amount = float(category_spending.iloc[0])
+            highest_pct = (highest_amount / expenses * 100) if expenses > 0 else 0
+            avg_expense = float(expenses_df["amount"].mean())
+        else:
+            category_spending = pd.Series(dtype=float)
+            highest_category = "—"
+            highest_amount = 0
+            highest_pct = 0
+            avg_expense = 0
+
+        c1, c2, c3, c4 = st.columns(4)
+        with c1:
+            st.markdown(f'''<div class="advisor-card green"><div class="icon">💵</div><div class="label">Total Income</div><div class="value">₹{income:,.2f}</div><div class="desc">Money received across your stored transactions.</div></div>''', unsafe_allow_html=True)
+        with c2:
+            st.markdown(f'''<div class="advisor-card red"><div class="icon">💸</div><div class="label">Total Expenses</div><div class="value">₹{expenses:,.2f}</div><div class="desc">Total spending recorded in the database.</div></div>''', unsafe_allow_html=True)
+        with c3:
+            st.markdown(f'''<div class="advisor-card blue"><div class="icon">💰</div><div class="label">Net Savings</div><div class="value">₹{savings:,.2f}</div><div class="desc">Income minus total expenses.</div></div>''', unsafe_allow_html=True)
+        with c4:
+            st.markdown(f'''<div class="advisor-card purple"><div class="icon">📈</div><div class="label">Savings Rate</div><div class="value">{savings_rate:.1f}%</div><div class="desc">Savings expressed as a percentage of income.</div></div>''', unsafe_allow_html=True)
+
+        st.markdown(
+            '''<div class="advisor-banner"><div class="title">🧠 Advisor Snapshot</div><div class="text">These insights are generated from explicit financial rules and the transactions currently stored in your SQLite database.</div></div>''',
+            unsafe_allow_html=True,
+        )
+
+        left, right = st.columns([1.05, 1])
+
+        with left:
+            st.markdown('<div class="ui-card-title">❤️ Financial Health</div><div class="ui-card-subtitle">A quick view of your current savings position</div>', unsafe_allow_html=True)
+            if savings_rate >= 30:
+                health_title, health_text, health_icon = "Strong savings position", "Your current savings rate is at least 30%.", "🟢"
+            elif savings_rate >= 20:
+                health_title, health_text, health_icon = "Good savings position", "Your current savings rate is between 20% and 30%.", "🔵"
+            elif savings_rate >= 10:
+                health_title, health_text, health_icon = "Moderate savings position", "Your current savings rate is between 10% and 20%.", "🟠"
+            else:
+                health_title, health_text, health_icon = "Savings needs attention", "Your current savings rate is below 10% or expenses exceed income.", "🔴"
+            st.markdown(f'''<div class="recommendation"><div class="title">{health_icon} {health_title}</div><div class="body">{health_text}</div></div>''', unsafe_allow_html=True)
+            progress = min(max(savings_rate / 50, 0), 1)
+            st.progress(progress)
+            st.caption(f"Savings-rate reference scale: {max(savings_rate, 0):.1f}% / 50%")
+
+        with right:
+            st.markdown('<div class="ui-card-title">🏆 Spending Focus</div><div class="ui-card-subtitle">The category contributing most to your expenses</div>', unsafe_allow_html=True)
+            if not category_spending.empty:
+                st.markdown(f'''<div class="recommendation"><div class="title">🛒 {highest_category}</div><div class="body">₹{highest_amount:,.2f} spent • {highest_pct:.1f}% of total expenses</div></div>''', unsafe_allow_html=True)
+                st.metric("Average expense transaction", f"₹{avg_expense:,.2f}")
+            else:
+                st.info("No expense transactions available.")
+
+        st.markdown('<div class="section-head">💡 Personalized Recommendations</div><div class="section-caption">Rule-based suggestions derived from your current financial metrics.</div>', unsafe_allow_html=True)
+
+        recommendations = []
+        if savings <= 0:
+            recommendations.append(("🔴 Review cash flow", "Expenses currently meet or exceed income. Review discretionary categories and compare spending against your budgets."))
+        elif savings_rate < 10:
+            recommendations.append(("🟠 Increase your savings buffer", "Your savings rate is below 10%. Review recurring and discretionary expenses to identify areas that can be reduced."))
+        elif savings_rate < 20:
+            recommendations.append(("🔵 Strengthen your savings rate", "Your savings rate is between 10% and 20%. Consider gradually increasing the amount retained from each income period."))
+        else:
+            recommendations.append(("🟢 Maintain your savings habit", "Your current savings rate is at least 20%. Continue monitoring expenses so the positive savings pattern is sustained."))
+
+        if not category_spending.empty:
+            if highest_pct >= 30:
+                recommendations.append(("🎯 Watch your largest category", f"{highest_category} accounts for {highest_pct:.1f}% of expenses. Reviewing this category may have a meaningful impact on total spending."))
+            else:
+                recommendations.append(("📊 Keep monitoring spending concentration", f"Your largest category is {highest_category} at {highest_pct:.1f}% of expenses. Continue tracking category trends over time."))
+            optional_reduction = highest_amount * 0.10
+            recommendations.append((
+                f"🧮 Optional {highest_category} review target",
+                f"A 10% reduction in {highest_category} would free approximately ₹{optional_reduction:,.2f} over the same recorded period. This is an illustrative target, not a required spending cut."
+            ))
+
+        if expenses > income:
+            recommendations.append(("🚨 Compare spending with your budget", "Your current expenses are higher than income. Use the Budget page to identify categories that are near or over their limits."))
+        elif income > 0 and expenses / income > 0.8:
+            recommendations.append(("⚠️ Keep an eye on spending ratio", f"Expenses currently use {(expenses / income) * 100:.1f}% of income. Monitoring discretionary spending can help preserve your savings."))
+        else:
+            recommendations.append(("📌 Continue tracking transactions", "Keeping transactions updated makes your analysis, budget monitoring and future recommendations more useful."))
+
+        for title, body in recommendations:
+            st.markdown(f'''<div class="recommendation"><div class="title">{title}</div><div class="body">{body}</div></div>''', unsafe_allow_html=True)
+
+        if not category_spending.empty:
+            st.markdown('<div class="section-head">📊 Spending Signals</div><div class="section-caption">A compact view of your largest expense categories.</div>', unsafe_allow_html=True)
+            top_n = category_spending.head(5)
+            for category, amount in top_n.items():
+                pct = (float(amount) / expenses * 100) if expenses > 0 else 0
+                st.markdown(f'''<div style="display:flex;justify-content:space-between;margin:10px 0 5px;color:#E2E8F0;font-size:12px;font-weight:700;"><span>{category}</span><span>₹{float(amount):,.2f} • {pct:.1f}%</span></div>''', unsafe_allow_html=True)
+                st.progress(min(max(pct / 100, 0), 1))
+
+
+# ============================================================
+
+# FINANCE CHAT
+# ============================================================
+
+elif page == "💬 Finance Chat":
+
+    st.markdown(
+        """
+<div class="hero">
+<h1>💬 Finance Chat</h1>
+<p>Ask questions about income, spending, savings, predictions and unusual transactions.</p>
+</div>
+""",
+        unsafe_allow_html=True,
+    )
+
+    from src.config import MOCK_LLM, is_llm_configured
+    if MOCK_LLM:
+        chat_mode_label = "RULE-BASED + LOCAL MOCK RESPONSES"
+        chat_mode_detail = "Live LLM generation is off. Add an API key and set MOCK_LLM=false to enable it."
+    elif is_llm_configured():
+        chat_mode_label = "LIVE LLM CONFIGURED"
+        chat_mode_detail = "General questions can use the configured language model; account calculations remain grounded in your records."
+    else:
+        chat_mode_label = "LOCAL MODE · API KEY MISSING"
+        chat_mode_detail = "Add OPENAI_API_KEY to .env and set MOCK_LLM=false to enable live generation."
+
+    st.markdown(
+        f"""
+<div class="chat-shell">
+<div class="chat-intro">
+<div class="chat-intro-title">🤖 Ask Finlytic AI</div>
+<div class="chat-intro-text">Ask about income, expenses, savings, categories, predictions or unusual spending. Answers are based on your stored financial data.</div>
+<div class="chat-status">● FINANCIAL DATA CONNECTED · {chat_mode_label}</div>
+<div style="margin-top:12px;color:#93C5FD;font-size:12px;">💡 {chat_mode_detail}</div>
+<div style="margin-top:8px;color:#93C5FD;font-size:12px;">Try: “How much did I spend?” or “What is my predicted expense?”</div>
+</div>
+</div>
+""",
+        unsafe_allow_html=True,
+    )
+
+    if "chat_history" not in st.session_state:
+        st.session_state.chat_history = []
+
+    if not st.session_state.chat_history:
+
+        st.markdown("### 💡 Try asking")
+
+        q1, q2, q3 = st.columns(3)
+
+        with q1:
+            st.markdown(
+                """
+<div class="suggestion">
+💸 How much did I spend?
+</div>
+""",
+                unsafe_allow_html=True,
+            )
+
+        with q2:
+            st.markdown(
+                """
+<div class="suggestion">
+🔮 What is my predicted expense?
+</div>
+""",
+                unsafe_allow_html=True,
+            )
+
+        with q3:
+            st.markdown(
+                """
+<div class="suggestion">
+🚨 Did you detect unusual spending?
+</div>
+""",
+                unsafe_allow_html=True,
+            )
+
+        st.markdown(
+            """
+<div class="chat-empty">
+<div class="chat-empty-icon">💬</div>
+Start a conversation with your financial assistant.
+</div>
+""",
+            unsafe_allow_html=True,
+        )
+
+    intent_labels = {
+        "income": "💵 Income",
+        "expenses": "💸 Total Expenses",
+        "savings": "💰 Savings",
+        "category": "📊 Category Spending",
+        "expense_analysis": "📊 Expense Analysis",
+        "savings_projection": "🔮 Savings Projection",
+        "prediction": "🔮 Expense Prediction",
+        "anomaly": "🚨 Anomaly Detection",
+        "comparison": "⚖️ Prediction Comparison",
+        "advice": "💡 Financial Advice",
+        "general": "🧠 General Financial Question",
+    }
+
+    agent_mode = st.toggle(
+        "🛠️ Agent mode (tool calling)",
+        value=True,
+        key="agent_mode",
+        help="The assistant picks tools that query your data, forecast and anomaly models, and the "
+             "knowledge base. Every figure comes from a tool result; expand 'Tool calls' to inspect them.",
+    )
+
+    def render_trace(trace):
+        with st.expander(f"🔧 Tool calls ({len(trace)})"):
+            for step in trace:
+                st.code(f"{step['tool']}({step['args']})  ·  {step['ms']} ms", language="python")
+                if step["error"]:
+                    st.error(step["error"])
+
+    for message in st.session_state.chat_history:
+
+        role = message["role"]
+        avatar = "👤" if role == "user" else "🤖"
+
+        with st.chat_message(
+            role,
+            avatar=avatar,
+        ):
+
+            st.markdown(message["content"])
+            if message.get("trace"):
+                render_trace(message["trace"])
+
+            if (
+                role == "assistant"
+                and "intent" in message
+            ):
+
+                intent = message["intent"]
+
+                st.caption(
+                    f"🔎 Detected intent: "
+                    f"`{intent_labels.get(intent, intent)}`"
+                )
+
+    # Use a regular Streamlit form instead of the pinned chat_input widget.
+    # This keeps the composer editable and submit-capable across browser
+    # viewport/layout variations and avoids the fixed-footer input issue.
+    with st.form("finance_chat_form", clear_on_submit=True):
+        composer_col, submit_col = st.columns([5, 1], vertical_alignment="bottom")
+        with composer_col:
+            question = st.text_input(
+                "Type your question",
+                placeholder="Ask about your income, spending, savings or financial concepts...",
+                key="finance_chat_input",
+                label_visibility="collapsed",
+            )
+        with submit_col:
+            submitted = st.form_submit_button(
+                "Send",
+                width="stretch",
+                type="primary",
+            )
+
+    if not submitted:
+        question = None
+
+    if question:
+
+        st.session_state.chat_history.append(
+            {
+                "role": "user",
+                "content": question,
+            }
+        )
+
+        with st.chat_message(
+            "user",
+            avatar="👤",
+        ):
+            st.markdown(question)
+
+        intent = detect_chat_intent(question)
+
+        with st.chat_message(
+            "assistant",
+            avatar="🤖",
+        ):
+
+            with st.spinner(
+                "Analyzing your financial data..."
+            ):
+
+                trace = None
+                try:
+                    if agent_mode:
+                        agent_result = finance_agent.answer(question, transactions_df)
+                        response = agent_result.answer
+                        trace = [
+                            {"tool": c.name, "args": c.args, "ms": c.ms, "error": c.error}
+                            for c in agent_result.calls
+                        ]
+                    else:
+                        response = answer_chat_question(question, transactions_df)
+
+                except Exception as exc:
+
+                    response = (
+                        "Sorry, I couldn't process "
+                        "that question right now."
+                    )
+
+                    st.error(
+                        f"Technical error: {exc}"
+                    )
+
+            st.markdown(response)
+            if trace:
+                render_trace(trace)
+
+            if not agent_mode:
+                st.caption(
+                    f"🔎 Detected intent: "
+                    f"`{intent_labels.get(intent, intent)}`"
+                )
+
+        st.session_state.chat_history.append(
+            {
+                "role": "assistant",
+                "content": response,
+                **({"trace": trace} if trace else {"intent": intent}),
+            }
+        )
+
+    if st.session_state.chat_history:
+
+        st.markdown("---")
+
+        clear_col1, clear_col2 = st.columns([5, 1])
+
+        with clear_col2:
+
+            if st.button(
+                "🗑️ Clear Chat",
+                key="finance_chat_clear_button",
+                width="stretch",
+            ):
+
+                st.session_state.chat_history = []
+
+                st.rerun()
+
+
+# ============================================================
+# ANOMALY DETECTION
+# ============================================================
+
+elif page == "🚨 Anomaly Detection":
+
+    st.markdown(
+        """
+<div class="hero">
+<h1>🚨 Spending Anomaly Detection</h1>
+<p>Identify unusual spending amounts and review the transactions that need attention.</p>
+<div class="hero-badge">● ISOLATION FOREST • UNSUPERVISED ML</div>
+</div>
+""",
+        unsafe_allow_html=True,
+    )
+
+    try:
+        expenses_df = transactions_df[
+            transactions_df["type"] == "Expense"
+        ].copy()
+
+        expense_count = len(expenses_df)
+        anomalies_df = get_anomalies()
+        if anomalies_df is None:
+            anomalies_df = pd.DataFrame()
+
+        anomaly_count = len(anomalies_df)
+        normal_count = max(expense_count - anomaly_count, 0)
+        anomaly_rate = anomaly_count / expense_count * 100 if expense_count else 0
+
+        # KPI cards
+        c1, c2, c3, c4 = st.columns(4)
+        cards = [
+            (c1, "💳", "EXPENSE TRANSACTIONS", f"{expense_count:,}", "blue"),
+            (c2, "🚨", "ANOMALIES DETECTED", f"{anomaly_count:,}", "red"),
+            (c3, "✅", "NORMAL TRANSACTIONS", f"{normal_count:,}", "green"),
+            (c4, "📊", "ANOMALY RATE", f"{anomaly_rate:.1f}%", "orange"),
+        ]
+        for col, icon, label, value, accent in cards:
+            with col:
+                st.markdown(f"""
+<div class=\"kpi-card {accent}\">
+<div class=\"kpi-label\">{icon} {label}</div>
+<div class=\"kpi-value\">{value}</div>
+</div>
+""", unsafe_allow_html=True)
+
+        st.markdown("<br>", unsafe_allow_html=True)
+
+        # Status banner
+        if anomaly_count == 0:
+            st.markdown("""
+<div class="advisor-banner success">
+<div class="banner-title">🟢 No unusual spending detected</div>
+<div class="banner-text">The current expense data contains no transactions flagged by the Isolation Forest model.</div>
+</div>
+""", unsafe_allow_html=True)
+        else:
+            st.markdown(f"""
+<div class="advisor-banner danger">
+<div class="banner-title">🔴 {anomaly_count} transaction(s) need review</div>
+<div class="banner-text">These transactions were flagged from a combination of amount, category, date and payment-method patterns. Review the explanation and context before drawing conclusions.</div>
+</div>
+""", unsafe_allow_html=True)
+
+        left, right = st.columns([1.25, 1])
+
+        with left:
+            st.markdown("### 🚨 Flagged Transactions")
+            st.caption("Transactions identified as unusual by Isolation Forest.")
+
+            if anomalies_df.empty:
+                st.info("No flagged transactions to display.")
+            else:
+                display_columns = [
+                    "date", "category", "description", "amount", "anomaly_score", "anomaly_reason"
+                ]
+                available_columns = [c for c in display_columns if c in anomalies_df.columns]
+                display_df = anomalies_df[available_columns].copy()
+
+                if "amount" in display_df.columns:
+                    display_df["amount"] = display_df["amount"].map(lambda x: f"₹{float(x):,.2f}")
+                if "anomaly_score" in display_df.columns:
+                    display_df["anomaly_score"] = display_df["anomaly_score"].map(lambda x: f"{float(x):.4f}")
+
+                display_df = display_df.rename(columns={
+                    "date": "Date",
+                    "category": "Category",
+                    "description": "Description",
+                    "amount": "Amount",
+                    "anomaly_score": "Anomaly Score",
+                    "anomaly_reason": "Why flagged",
+                })
+                st.dataframe(display_df, width="stretch", hide_index=True)
+
+        with right:
+            st.markdown("### 🧠 Detection Method")
+            st.markdown("""
+<div class="method-card">
+<div class="method-row"><span>Model</span><strong>Isolation Forest</strong></div>
+<div class="method-row"><span>Learning</span><strong>Unsupervised ML</strong></div>
+<div class="method-row"><span>Features</span><strong>Amount, category, date and payment method</strong></div>
+<div class="method-row"><span>Labels required</span><strong>No</strong></div>
+</div>
+""", unsafe_allow_html=True)
+
+            st.markdown("### 📖 How to read it")
+            st.markdown("""
+<div class="method-card">
+<p><b>🔴 Anomaly</b> — model prediction <code>-1</code></p>
+<p><b>🟢 Normal</b> — model prediction <code>1</code></p>
+<p><b>Anomaly score</b> — lower values indicate more unusual observations.</p>
+</div>
+""", unsafe_allow_html=True)
+
+        if not anomalies_df.empty and "amount" in anomalies_df.columns:
+            st.markdown("### 📊 Flagged Spending by Category")
+            category_anomalies = (
+                anomalies_df.groupby("category")["amount"]
+                .sum().sort_values(ascending=False)
+            )
+            if not category_anomalies.empty:
+                fig = px.bar(
+                    x=category_anomalies.index,
+                    y=category_anomalies.values,
+                    labels={"x": "Category", "y": "Flagged Amount"},
+                )
+                fig.update_layout(
+                    height=380,
+                    paper_bgcolor="rgba(0,0,0,0)",
+                    plot_bgcolor="rgba(0,0,0,0)",
+                    font=dict(color="#F9FAFB"),
+                    margin=dict(l=10, r=10, t=20, b=10),
+                    showlegend=False,
+                    xaxis=dict(showgrid=False),
+                    yaxis=dict(showgrid=True, gridcolor="rgba(148,163,184,0.14)", tickprefix="₹"),
+                )
+                fig.update_traces(
+                    marker_color="#EF4444",
+                    hovertemplate="%{x}<br>₹%{y:,.2f}<extra></extra>",
+                )
+                st.plotly_chart(fig, width="stretch", config={"displayModeBar": False})
+
+        st.markdown("""
+<div class="info-card">
+<div class="ui-card-title">ℹ️ Important</div>
+<div class="ui-card-subtitle">An anomaly is a statistical signal, not proof that a transaction is incorrect or fraudulent. Review the flagged transaction in context.</div>
+</div>
+""", unsafe_allow_html=True)
+
+        st.markdown("### 🧩 Data & Model Notes")
+        st.markdown("""
+<div class="method-card">
+<div class="method-row"><span>Database</span><strong>SQLite</strong></div>
+<div class="method-row"><span>Data analysis</span><strong>Pandas</strong></div>
+<div class="method-row"><span>Expense prediction</span><strong>Random Forest Regressor</strong></div>
+<div class="method-row"><span>Anomaly detection</span><strong>Isolation Forest</strong></div>
+<div class="method-row"><span>Finance Chat intent</span><strong>Rule-based intent detection</strong></div>
+<div class="method-row"><span>AI fallback</span><strong>LLM integration layer</strong></div>
+</div>
+<p style="color:#9CA3AF;font-size:12px;margin-top:8px;">The prediction model uses historical expense features, while anomaly detection evaluates transaction amounts without requiring labeled examples.</p>
+""", unsafe_allow_html=True)
+
+    except Exception as exc:
+        st.error(f"Unable to run anomaly detection: {exc}")
+
