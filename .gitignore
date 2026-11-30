@@ -41,12 +41,6 @@ models/
 # Tooling
 .pytest_cache/
 
-# Sensitive environment files
-.env
-.env.*
-!.env.example
-
-# Local databases and personal finance data
-*.db
-data/budgets.csv
-data/transactions.csv
+# Synthetic demo seed data (intentionally committed; contains no real user records)
+!data/transactions.csv
+!data/budgets.csv

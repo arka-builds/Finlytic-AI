@@ -1,6 +1,6 @@
 # 💰 Finlytic AI — Tool-Calling Finance Agent with Hybrid RAG and ML
 
-[![CI](https://github.com/arka829636/Finlytic-AI/actions/workflows/ci.yml/badge.svg)](https://github.com/arka829636/Finlytic-AI/actions)
+[![CI](https://github.com/arka-builds/Finlytic-AI/actions/workflows/ci.yml/badge.svg)](https://github.com/arka-builds/Finlytic-AI/actions)
 ![Python](https://img.shields.io/badge/python-3.11%2B-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
@@ -77,14 +77,14 @@ Design notes and trade-offs: [`architecture.md`](architecture.md). Interview pre
 ## Quick start
 
 ```bash
-git clone https://github.com/arka829636/Finlytic-AI.git && cd Finlytic-AI
+git clone https://github.com/arka-builds/Finlytic-AI.git && cd Finlytic-AI
 python -m venv .venv && source .venv/bin/activate      # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 cp .env.example .env                                   # keeps MOCK_LLM=true (no API key needed)
 python -m streamlit run app.py
 ```
 
-Register an account — it is seeded with a synthetic demo dataset (≈5 months, dates re-based so the newest record is today).
+Register an account — it is seeded with the bundled synthetic demo dataset (`data/transactions.csv` and `data/budgets.csv`; ≈5 months, dates re-based so the newest transaction is today). These CSVs are reproducible sample data, not real user records.
 
 **Docker:** `docker build -t finlytic . && docker run -p 8501:8501 -v finlytic-data:/data finlytic`
 

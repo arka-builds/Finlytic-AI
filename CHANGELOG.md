@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-11-30 — Finlytic AI 2.2 cleanup and packaging fixes
+
+- Removed the stale `app_final_polished.py` application copy; `app.py` remains the sole Streamlit entry point.
+- Removed the misspelled, outdated `architechture.md`; `architecture.md` is the canonical architecture document.
+- Kept `data/transactions.csv` and `data/budgets.csv` as bundled synthetic demo seed data so fresh accounts can be populated from a clean clone.
+- Changed `FINLYTIC_SHOW_RESET_CODE` to `false` by default; enable it only for a local demo when no email delivery is configured.
+- Updated repository badge and clone links to the canonical `arka-builds/Finlytic-AI` URL.
+
 ## UI/UX overhaul
 
 - **Structure:** page code moved from `app.py` into `src/ui/` (`auth_view`, `transactions_view`, `budget_view`, `advisor_view`, `chat_view`, `knowledge_view`, `anomaly_view`, shared `components`). `app.py` keeps routing and the rule-based chat helpers.
